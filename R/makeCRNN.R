@@ -131,7 +131,7 @@ CRNN <- function(numReactions,initialValues,funcValues, model.name="CRNN"){
 		"}"
 	)
 	C <- c(C,
-		sprintf("int %s_vf(double t, double *y, double *f, void *par){", model.name),
+		sprintf("int %s_vf(double t, const double *y, double *f, void *par){", model.name),
 		"\tif (!y || !f) return(numStV);",
 		"\tint i,j;",
 		"\tstruct par *p = par;",
@@ -151,7 +151,7 @@ CRNN <- function(numReactions,initialValues,funcValues, model.name="CRNN"){
 		"}"
 	)
 	C <- c(C,"",
-		sprintf("int %s_func(double t, double *y, double *func, void *par){", model.name),
+		sprintf("int %s_func(double t, const double *y, double *func, void *par){", model.name),
 		"\tif (!y || !func) return numFun;",
 		"\tstruct par *p=par;",
 		sprintf("\tdouble %s = y[_%s];",names(initialValues),names(initialValues)),
@@ -159,7 +159,7 @@ CRNN <- function(numReactions,initialValues,funcValues, model.name="CRNN"){
 		"\treturn GSL_SUCCESS;",
 		"}")
 	C <- c(C,"",
-		sprintf("int %s_jac(double t, double *y, double *jac, double dfdt[], void *par){", model.name),
+		sprintf("int %s_jac(double t, const double *y, double *jac, double dfdt[], void *par){", model.name),
 		"\tif (!y || !jac) return numStV*numStV;",
 		"\tint i,j,k;",
 		"\tstruct par *p=par;",
@@ -195,7 +195,7 @@ CRNN <- function(numReactions,initialValues,funcValues, model.name="CRNN"){
 	## default parameter values:
 	C <- c(C,"",
 		writeComment(c("These are default values for the parameters.","They may depend on the initialization time t.")),
-		sprintf("int %s_default(double t, void *par){", model.name),
+		sprintf("int %s_default(double t, double *par){", model.name),
 		"\tif(!par) return numRct;",
 		"\tdouble *p=par;",
 		"/*\tIt is a bit unclear what to do here for CRNNs, as they have more complex parameters. */",
