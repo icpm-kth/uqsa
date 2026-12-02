@@ -1,3 +1,13 @@
+## uqsa 0.8.5
+
+Most recently, CRAN ran M1-SAN tests, which I didn't know was a thing you investigated.
+We have addressed all issues of the "address sanitization" type using rhub.
+
+- m1-san is clean
+- clang-asan is clean
+- introduced a plot function for stochastic models
+- added some more print functions for the objects we define
+
 ## uqsa 0.8.3
 
 - The ODE solver was made more robust with respect to missing data
