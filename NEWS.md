@@ -1,3 +1,8 @@
+# uqsa 0.8.5
+
+- bug fixes
+- added an animated plot function for the stochastic version of the model
+
 # uqsa 0.8.4
 
 - added a print function for the model itself
