@@ -430,7 +430,7 @@ gsl_matrix* init_alloc(const gsl_odeiv2_system sys, gsl_matrix *p){
 	gsl_matrix *Y0 = gsl_matrix_alloc(N,ny);
 	double t = 0.0;
 	gsl_matrix_set_zero(Y0);
-	if (ODE_init){
+	if (ODE_init && p){
 		for (i=0;i<N;i++){
 			ODE_init(t,gsl_matrix_ptr(Y0,i,0),gsl_matrix_ptr(p,i,0));
 		}
@@ -807,9 +807,14 @@ r_gsl_odeiv2_outer_fi(
 	if (sys.dimension == 0 || ODE_default==NULL || ODE_init==NULL){
 		REprintf("[%s] loading model has failed (system dimension: «%zu»).\n",__func__,sys.dimension);
 		UNPROTECT(1); /* res_list */
+		if (sys.params) free(sys.params);
 		return R_NilValue;
 	}
 	gsl_matrix *P = params_alloc(experiments);
+	if (P) {
+		free(sys.params);
+		sys.params = NULL;
+	}
 	gsl_matrix *Y0 = init_alloc(sys,P);
 	size_t nf = ODE_func ? abs(ODE_func(0,NULL,NULL,NULL)):0;
 	size_t ny = sys.dimension;
@@ -825,7 +830,9 @@ r_gsl_odeiv2_outer_fi(
 		t0 = asReal(from_list(VECTOR_ELT(experiments,i),"intial_time initialTime t0 T0"));
 		ev = event_from_R(from_list(VECTOR_ELT(experiments,i),"event events scheduledEvents scheduledEvent scheduled_event"));
 		initial_value = gsl_matrix_row(Y0,i);
-		sys.params = gsl_matrix_ptr(P,i,0);
+		if (P){
+			sys.params = gsl_matrix_ptr(P,i,0);
+		}
 		nt = length(t);
 		time=gsl_vector_view_array(REAL(t),nt);
 		ny = Y0->size2;
@@ -843,11 +850,11 @@ r_gsl_odeiv2_outer_fi(
 			/* fall through */
 		case output_grad_log_likelihood:
 			gll=PROTECT(allocMatrix(REALSXP,np,M));        /* gradient of log-likelihood */
+			sy_k=malloc(sizeof(double)*ny*np*nt);          /* sensitivity of state: d state/dp */
+			sf_k=malloc(sizeof(double)*nf*np*nt);          /* sensitivity of  func: d  func/dp */
 			/* fall through */
 		case output_log_likelihood:
 			ll=PROTECT(NEW_NUMERIC(M));                    /* log-likelihood */
-			sy_k=malloc(sizeof(double)*ny*np*nt);          /* sensitivity of state: d state/dp */
-			sf_k=malloc(sizeof(double)*nf*np*nt);          /* sensitivity of  func: d  func/dp */
 			/* fall through */
 		case output_functions:
 			func=PROTECT(alloc3DArray(REALSXP,nf,nt,M));   /* output functions */
@@ -955,6 +962,9 @@ r_gsl_odeiv2_outer_fi(
 	} // experiments: 0 to N-1
 	sensApproxMemFree(saMem); /* frees the memory of temporary matrices of sensitivity approximation */
 	UNPROTECT(1); /* res_list */
+	if (!P && sys.params) { // P was not used to override the default parameters.
+		free(sys.params);
+	}
 	gsl_odeiv2_driver_free(driver);
 	gsl_matrix_free(P);
 	gsl_matrix_free(Y0);
@@ -1046,7 +1056,8 @@ r_gsl_odeiv2_outer_CRNN(
 				"event events scheduledEvents scheduledEvent scheduled_event"
 			)
 		);
-		initial_value = gsl_vector_view_array(REAL(iv),ny);
+		update_initial_values(&initial_value.vector,sys,iv);
+		//initial_value = gsl_vector_view_array(REAL(iv),ny);
 		nt = length(t);
 		time=gsl_vector_view_array(REAL(t),nt);
 		Y=PROTECT(alloc3DArray(REALSXP,ny,nt,M));
