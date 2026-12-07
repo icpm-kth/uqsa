@@ -438,7 +438,7 @@ gsl_matrix* init_alloc(const gsl_odeiv2_system sys, gsl_matrix *p){
 	return Y0;
 }
 
-void update_initial_values(gsl_vector *y0, gsl_odeiv2_system sys, Rdata iv){
+static void update_initial_values(gsl_vector *y0, gsl_odeiv2_system sys, Rdata iv){
 	gsl_vector_view r_init;
 	if (!y0 || !sys.params) return;
 	if (iv != R_NilValue && IS_VECTOR(iv) && TYPEOF(iv) == REALSXP && length(iv) == y0->size){
