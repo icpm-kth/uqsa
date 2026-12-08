@@ -450,7 +450,7 @@ static void update_initial_values(gsl_vector *y0, gsl_odeiv2_system sys, Rdata i
 }
 
 
-void set_names(Rdata list, const char *names[])
+static void set_names(Rdata list, const char *names[])
 {
 	ssize_t i=0;
 	ssize_t n=0;

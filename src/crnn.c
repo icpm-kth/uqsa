@@ -49,44 +49,62 @@
 /*                                                                  */
 
 struct par {
-	double *l;        /* log(k), rate coefficients                     */
-	double *nu;       /* stoichiometry                                 */
-	double *mu;       /* modifiers (enzymes); not consumed or produced */
-	int numStV;       /* number of state variables                     */
-	int numPar;       /* number of parameters                          */
-	int numRct;       /* number of reactions                           */
-	int dim_l[3];  /* dimensions of l                               */
-	int dim_nu[3]; /* dimensions of nu                              */
-	int dim_mu[3]; /* dimensions of m                               */
+	double *l;        // log(k), rate coefficients
+	double *nu;       // stoichiometry
+	double *mu;       // modifiers (enzymes); not consumed or produced
+	int numStV;       // number of state variables
+	int numPar;       // number of parameters
+	int numRct;       // number of reactions
+	int dim_l[3];     // dimensions of l
+	int dim_nu[3];    // dimensions of nu
+	int dim_mu[3];    // dimensions of m
 };
 
+// Computes forward and backward mass-action fluxes for reaction `j` (0-based).
+// No allocation; reads `p->l`, `p->nu`, `p->mu`, and state `y`.
+static inline void crnn_reaction_flux(
+	int j,              // which reaction
+	const double *y,    // state-variables
+	const struct par *p,// parameter struct
+	double *fwd_flux,   // out: forward reaction rate, scalar
+	double *bwd_flux    // out: reverse reaction rate, scalar
+) {
+	const int numStV = p->numStV;
+	double log_fwd = p->l[l];            // log(kf)
+	double log_bwd = p->l[p->numRct+l];  // log(kr)
+	double *nu = p->nu;
+	double *mu = p->mu;
+	double log_y_i;
+	for (int i = 0; i < numStV; i++) {
+		log_y = log(y[i]);
+		if (nu[i+numStV*j] < 0.0) {
+			log_fwd += fabs(nu[i+numStV*j]) * log_y_i;  // reactant (nu < 0 -> -nu > 0)
+		} else if (nu[i+numStV*j] > 0.0) {
+			log_bwd += fabs(nu[i+numStV*j]) * log_y_i;  // product
+		}
+		if (mu[i+numStV*j] > 0.0) {
+			log_fwd += fabs(mu[i+numStV*j]) * log_y_i;  // catalytic modifiers
+			log_bwd += fabs(mu[i+numStV*j]) * log_y_i;
+		}
+	}
+	*fwd_flux = exp(log_fwd);
+	*bwd_flux = exp(log_bwd);
+}
+
 int CRNN_vf(double t, double *y, double *f, void *par){
-	if (!y || !f) return(numStV);
-	int i,j,k;
+	if (!par) return GSL_EINVAL;
 	struct par *p = par;
-	double *nu=p->nu;
 	const int numRct=p->numRct;
 	const int numStV=p->numStV;
+	if (!y || !f) return(numStV);
+	int i,j;
+	double *nu=p->nu;
 	double fwdFlux;
 	double bwdFlux;
 	double netFlux;
-	CRNN_flux(t,y,fwdFlux,bwdFlux,p);
 	memset(f,0,numStV*sizeof(double));
 	for (j = 0; j < numRct; j++) {
-		for (i = 0; i < numStV; i++) {
-			if (nu[i+numStV*j] < 0.0) {
-				fwdFlux -= nu[i+numStV*j]*log(y[i]); /* a reactant */
-			}
-			if (m[i+numStV*j] > 0.0){
-				fwdFlux += mu[i+numStV*j]*log(y[i]); /* a modifier */
-				bwdFlux += mu[i+numStV*j]*log(y[i]); /* a modifier */
-			}
-			if (nu[i+numStV*j] > 0.0) {
-				bwdFlux += nu[i+numStV*j]*log(y[i]); /* a product */
-			}
-		}
-		fwdFlux = exp(fwdFlux);
-		bwdFlux = exp(bwdFlux);
+		crnn_reaction_flux(j,y,p,&fwdFlux,&bwdFlux);
 		netFlux = fwdFlux - bwdFlux;
 		for (i = 0; i < numStV; i++) {
 			f[i] += nu[i+numStV*j]*netFlux;
@@ -95,24 +113,34 @@ int CRNN_vf(double t, double *y, double *f, void *par){
 	return GSL_SUCCESS;
 }
 
+// calculates the Jacobian of the system\
+// when the output `*jac` is missing, the function returns the needed matrix size for jac
+// when `*par` is missing, GSL_EINVAL is returned
 int CRNN_jac(double t, double *y, double *jac, double dfdt[], void *par){
+	if (!par) return GSL_EINVAL;
+	struct par *p=par;
+	const int numRct=p->numRct;
+	const int numStV=p->numStV;
 	if (!y || !jac) return numStV*numStV;
 	int i,j,k;
-	struct par *p=par;
 	double *l=p->l;
 	double *nu=p->nu;
 	double *m=p->m;
-	const int numRct=p->numRct;
-	const int numStV=p->numStV;
-	double fwdFlux[numRct];
-	double bwdFlux[numRct];
-	CRNN_flux(t,y,fwdFlux,bwdFlux,p);
-	for (i = 0; i < numStV; i++){
-		for (j = 0; j < numStV; j++) {
-			jac[i*numStV+j]=0;
-			for (k = 0; k < numRct; k++) {
+	double fwdFlux;
+	double bwdFlux;
+	memset(jac,0,(size_t) numStV * numStV * sizeof(double));
+	if (dfdt) {
+		memset(dfdt,0,numStV*sizeof(double));
+	}
+	for (k = 0; k < numRct; k++) {
+		crnn_reaction_flux(k,y,p,&fwdFlux,&bwdFlux);
+		for (i = 0; i < numStV; i++){
+			for (j = 0; j < numStV; j++) {
 				if (y[j]>0) {
-					jac[i*numStV+j] -= nu[i+numStV*k]*(fwdFlux[k]*(nu[j+numStV*k]<0)+bwdFlux[k]*(nu[j+numStV*k]>0))*nu[j+numStV*k]/y[j];
+					jac[i*numStV+j] += nu[i+numStV*k]*(fwdFlux*(nu[j+numStV*k]<0) - bwdFlux*(nu[j+numStV*k]>0))*fabs(nu[j+numStV*k])/y[j];
+					if (mu[j+numStV*k]>0) {
+						jac[i*numStV+j] += nu[i+numStV*k]*(fwdFlux - bwdFlux)*mu[j+numStV*k]/y[j];
+					}
 				}
 			}
 		}
@@ -158,6 +186,7 @@ static int r_dim_to_int(const Rdata x, int dim[static 3]){
 		break;
 	default:
 		REprintf("[%s] The CRNN parameters should be 2 or 3 dimensional numeric arrays (not %i). ",__func__,LENGTH(r_dims));
+		Rf_error("bad parameters passed to solver.");
 		return EXIT_FAILURE;
 	}
 	return EXIT_SUCCESS;
@@ -178,7 +207,7 @@ struct par CRNN_par(Rdata lparameters, Rdata stoichiometry, Rdata modifiers, siz
 	p.l = REAL(lparameters)+(k%p.dim_l[2])*prod(p.dim_l,2);
 	p.nu = REAL(stoichiometry)+(k%p.dim_nu[2])*prod(p.dim_nu,2);
 	p.mu = REAL(modifiers)+(k%p.dim_mu[2])*prod(p.dim_mu,2);
-	return GSL_SUCCESS;
+	return p;
 }
 
 static void update_initial_values(gsl_vector *y0, gsl_odeiv2_system sys, Rdata iv){
@@ -265,6 +294,21 @@ static int simulate_time_series(
 	return status;
 }
 
+static void set_names(Rdata list, const char *names[])
+{
+	ssize_t i=0;
+	ssize_t n=0;
+	while (names && names[i++]){
+		n++;
+	}
+	if (n==0) return;
+	Rdata rnames=PROTECT(allocVector(STRSXP, n));
+	for (i=0;i<n;i++){
+		SET_STRING_ELT(rnames,i,mkChar(names[i]));
+	}
+	SET_NAMES(list,rnames);
+	UNPROTECT(1);
+}
 
 Rdata /* the trajectories as a list (same size as experiments) */
 r_gsl_odeiv2_crnn(
@@ -325,7 +369,7 @@ r_gsl_odeiv2_crnn(
 		t0 = asReal(
 			from_list(
 				VECTOR_ELT(experiments,i),
-				"intial_time initialTime t0 T0"
+				"initial_time initialTime t0 T0"
 			)
 		);
 		ev = event_from_R(
@@ -369,7 +413,7 @@ r_gsl_odeiv2_crnn(
 		set_names(yf_list,yf_names);
 		SET_VECTOR_ELT(res_list,i,yf_list);
 		if (ev) event_free(&ev);
-		UNPROTECT(7);
+		UNPROTECT(6);
 	} // experiments: 0 to N-1
 	UNPROTECT(1); /* res_list */
 	gsl_vector_free(initial_value);
