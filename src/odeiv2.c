@@ -1019,7 +1019,7 @@ r_gsl_odeiv2_outer_CRNN(
 	double t0;
 	clock_t ct0, ct1;
 	const char *yf_names[]={"state","func","cpuSeconds","numSteps","status",NULL};
-	gsl_vector_view initial_value, time;
+	gsl_vector_view time;
 	gsl_matrix_view y;
 	size_t nt;
 	struct event *ev=NULL;
@@ -1035,6 +1035,7 @@ r_gsl_odeiv2_outer_CRNN(
 	size_t nf = abs(ODE_func(0,NULL,NULL,NULL));
 	size_t ny = sys.dimension;
 	size_t np = abs(nrows(lparameters)); /* also number of reactions */
+	gsl_vector *initial_value = gsl_vector_calloc(ny);
 	unsigned long NMAX=asInteger(nmax);
 	gsl_odeiv2_driver *driver = gsl_odeiv2_driver_alloc_y_new(&sys,T,h,abs_tol,rel_tol);
 	if (NMAX) gsl_odeiv2_driver_set_nmax(driver,NMAX);
@@ -1056,8 +1057,7 @@ r_gsl_odeiv2_outer_CRNN(
 				"event events scheduledEvents scheduledEvent scheduled_event"
 			)
 		);
-		update_initial_values(&initial_value.vector,sys,iv);
-		//initial_value = gsl_vector_view_array(REAL(iv),ny);
+		update_initial_values(initial_value,sys,iv);
 		nt = length(t);
 		time=gsl_vector_view_array(REAL(t),nt);
 		Y=PROTECT(alloc3DArray(REALSXP,ny,nt,M));
@@ -1075,7 +1075,7 @@ r_gsl_odeiv2_outer_CRNN(
 				sys,
 				driver,
 				t0,
-				&(initial_value.vector),
+				initial_value,
 				&(time.vector),
 				ev,
 				&(y.matrix),
@@ -1109,6 +1109,7 @@ r_gsl_odeiv2_outer_CRNN(
 		UNPROTECT(7);
 	} // experiments: 0 to N-1
 	UNPROTECT(1); /* res_list */
+	gsl_vector_free(initial_value);
 	gsl_odeiv2_driver_free(driver);
 	return res_list;
 }
