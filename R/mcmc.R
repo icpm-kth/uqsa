@@ -343,6 +343,64 @@ pbdMPI_bcast_reduce_temperatures <- function(i, B, LL, H, r, comm, cs){
 }
 
 
+#' Neighboring ranks are found to swap temperatures with them
+#'
+#' Using this function, half of all ranks get the opportunity to swap
+#'
+#' Given a current log-likelihood, temperature and step-size, this
+#' function will determine which rank holds the next lower or higher
+#' beta value and attempts to swap the temperatuires between them.
+#'
+#' @param i MCMC iteration (for round-robin rank selection)
+#' @param B inverse temperature (parallel tempering)
+#' @param LL log-likelihood value of current point
+#' @param H algorithm's step size (often called epsilon in literature)
+#' @param r MPI rank
+#' @param comm MPI communicator
+#' @param cs MPI comm size
+#' @noRd
+#' @return a list: `list(B,H)` with the new (or unchanged) values
+#' @examples
+#' ## only in an MPI context
+#' \dontrun{
+#'   pbdMPI_swap_temperatures(
+#'     i,
+#'     betaValue,
+#'     LogLikelihoodValueL,
+#'     CurrentStepSize,
+#'     rank,
+#'     mpi_comm,
+#'     mpi_comm_size
+#'   )
+#' }
+pbdMPI_swap_temperatures <- function(i, B, LL, H, r, comm, cs){
+	if (!requireNamespace("pbdMPI",quietly=TRUE)) stop("this functions requires that pbdMPI is installed.")
+	allB <- unlist(pbdMPI::allgather(B,comm=comm))
+	ord <- order(allB)
+	pos <- match(r+1,ord)
+	pm <- 2*(pos%%2 != i%%2)-1
+	partner <- pos + pm
+
+	ret <- list(B=B,H=H)
+	if (1 <= partner && partner <= cs){ # attempt the swap
+		xr <- ord[partner]-1
+		xrB  <- allB[xr+1]
+		xrLL <- pbdMPI::sendrecv(LL, rank.dest=xr, rank.source = xr, comm = comm)
+		xrH  <- pbdMPI::sendrecv(H, rank.dest=xr, rank.source = xr, comm = comm)
+		if (r < xr){
+			decision <- change_temperature(B,LL,xrB,xrLL)
+			pbdMPI::send(decision, rank.dest = xr, comm = comm)
+		} else {
+			decision <- pbdMPI::recv(rank.source = xr, comm = comm)
+		}
+		if (isTRUE(decision)){
+			ret <- list(B=xrB,H=xrH)
+		}
+	}
+	return(ret)
+}
+
+
 #' Creates the MPI version of an MCMC sampler
 #'
 #' this version of the MCMC function returns a Markov chain closure
@@ -388,7 +446,7 @@ pbdMPI_bcast_reduce_temperatures <- function(i, B, LL, H, r, comm, cs){
 #'   ## prepare the update functions
 #'   pt_mcmc <- mcmc_mpi(update, comm, swapDelay=0, swapFunc=pbdMPI_bcast_reduce_temperatures)
 #' }
-mcmc_mpi <- function(update, comm, swapDelay=0, swapFunc=pbdMPI_bcast_reduce_temperatures, initial.value=NULL, verbose=getOption("uqsa.verbose",FALSE)){
+mcmc_mpi <- function(update, comm, swapDelay=0, swapFunc=pbdMPI_swap_temperatures, initial.value=NULL, verbose=getOption("uqsa.verbose",FALSE)){
 	if (is.null(initial.value) || inherits(initial.value,"mcmcVariable")){
 		if (as.logical(verbose)) cli::cli_alert_info("Markov chain will start with provided initial position, by default.")
 	} else {
@@ -415,12 +473,9 @@ mcmc_mpi <- function(update, comm, swapDelay=0, swapFunc=pbdMPI_bcast_reduce_tem
 			ll[i] <- LL
 			b[i]  <- B
 			h[i] <- eps
-			for (j in seq(0,cs-1)){
-				res <- swapFunc(j,B,LL,eps,r,comm,cs)
-				B <- res$B
-				LL <- res$LL
-				eps <- res$H
-			}
+			res <- swapFunc(i,B,LL,eps,r,comm,cs)
+			B <- res$B
+			eps <- res$H
 			attr(parMCMC,"beta") <- B
 			attr(parMCMC,"logLikelihood") <- LL
 			swaps[i] <- (B != b[i])
@@ -695,7 +750,7 @@ gatherReplicas <- function(files){
 #' B <- t(A) + A
 #' print(is.invertible(B))
 is.invertible <- function(G=NULL,abs_tol=1e-11){
-	return(!is.null(G) && is.numeric(G) && is.matrix(G) && all(dim(G)>0) && !any(is.na(G)) && all(is.finite(G)) && isSymmetric(G) && rcond(G) > abs_tol)
+	return(isTRUE(!is.null(G) && is.numeric(G) && is.matrix(G) && all(dim(G)>0) && !any(is.na(G)) && all(is.finite(G)) && isSymmetric(G) && rcond(G) > abs_tol))
 }
 
 dmvnorm <- function(x,mean,precision){
@@ -724,15 +779,16 @@ rmvnorm <- function(mean,precision){
 
 #' Makes an SMMALA move
 #'
-#' The Simiplified Manifold Metropolis Adjusted Langevin Algorithm uses a
-#' move instriction that uses a Gaussian kernel that is shifted away
-#' from the current point
+#' The Simiplified Manifold Metropolis Adjusted Langevin Algorithm makes
+#' moves using a Gaussian kernel that is shifted away
+#' from the current point.
 #'
 #' @noRd
 #' @param beta inverse temperature (parallel tempering)
 #' @param parGiven given point
 #' @return SMMALA proposal point
-smmala_move <- function(beta,parGiven,fisherInformationPrior,eps=1e-2){
+smmala_move <- function(beta,parGiven,fisherInformationPrior,eps=1e-2,C=2){
+	## eps is h^2 in the normal notation of the algorithm
 	stopifnot(parGiven %has% c("fisherInformation","gradLogLikelihood","gradLogPrior"))
 	stopifnot(!is.null(beta) && !any(is.na(beta)) && is.finite(beta))
 	fiGiven <- parGiven %@% "fisherInformation"
@@ -741,15 +797,18 @@ smmala_move <- function(beta,parGiven,fisherInformationPrior,eps=1e-2){
 	G0 <- fisherInformationPrior
 	G <- (beta^2*fiGiven)+G0
 	stopifnot(!is.null(G) && is.matrix(G))
-	if (isTRUE(is.invertible(G))){
-		g <- solve(G,as.numeric(beta*gradLGiven+gradPGiven))
+	if (is.invertible(G)){
+		g <- as.numeric(beta*gradLGiven+gradPGiven)
+		G_1_g <- solve(G,g)
 	} else {
 		stopifnot(is.matrix(G0) && isSymmetric(G0))
-		g <- solve(G0,gradPGiven)
+		g <- gradPGiven
+		G_1_g <- solve(G0,gradPGiven)
 		G <- G0
 	}
+	n <- 1+eps*sqrt(t(g) %*% G_1_g)/(2*C)
 	parProposal <- rmvnorm(
-		mean=parGiven+0.5*eps*g,
+		mean=parGiven+0.5*eps*G_1_g/n,
 		precision=G/eps
 	)
 	names(parProposal) <- names(parGiven)
@@ -766,7 +825,7 @@ smmala_move <- function(beta,parGiven,fisherInformationPrior,eps=1e-2){
 #' @param beta inverse temperature (parallel tempering)
 #' @param parGiven given point
 #' @return SMMALA proposal point
-smmala_move_density <- function(beta,parProposal,parGiven,fisherInformationPrior,eps=1e-2){
+smmala_move_density <- function(beta,parProposal,parGiven,fisherInformationPrior,eps=1e-2,C=2){
 	stopifnot(parGiven %has% c("fisherInformation","gradLogLikelihood","gradLogPrior"))
 	stopifnot(!is.null(beta) && !any(is.na(beta)) && is.finite(beta))
 	fiGiven <- parGiven %@% "fisherInformation"
@@ -775,17 +834,20 @@ smmala_move_density <- function(beta,parProposal,parGiven,fisherInformationPrior
 	G0 <- fisherInformationPrior
 	G <- (beta^2*fiGiven)+G0
 	stopifnot(!is.null(G) && is.matrix(G))
-	if (isTRUE(is.invertible(G))){ # isTRUE has some additional safety for breakage cases we didn't consider
-		g <- solve(G,beta*gradLGiven+gradPGiven)
+	if (is.invertible(G)){
+		g <- as.numeric(beta*gradLGiven+gradPGiven)
+		G_1_g <- solve(G,g)
 	} else {
 		stopifnot(is.matrix(G0) && isSymmetric(G0))
-		g <- solve(G0,gradPGiven)
+		g <- gradPGiven
+		G_1_g <- solve(G0,gradPGiven)
 		G <- G0
 	}
+	n <- 1+eps*sqrt(t(g) %*% G_1_g)/(2*C)
 	return(
 		dmvnorm(
 			as.numeric(parProposal),
-			mean=as.numeric(parGiven+0.5*eps*g),
+			mean=as.numeric(parGiven+0.5*eps*G_1_g/n),
 			precision=G/eps
 		)
 	)
