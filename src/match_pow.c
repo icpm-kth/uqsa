@@ -158,6 +158,8 @@ Rdata replace_pow(Rdata str){
 			strcpy(src,buffer);
 		}
 		SET_STRING_ELT(w, i, mkChar(buffer));
+		free(buffer);
+		free(src);
 	}
 	UNPROTECT(1);
 	return w;

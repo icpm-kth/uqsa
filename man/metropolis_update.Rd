@@ -71,7 +71,8 @@ s <- simulator.c(ex,o,omit=0)
 dprior <- dNormalPrior(values(m$Parameter),m$Parameter$stdv)
 p <- mcmc_init(1.0,values(m$Parameter),s,ll,dprior)
 UP <- metropolis_update(s,ll,dprior=dprior,Sigma=diag(m$Parameter$stdv)^2)
-p2 <- UP(p)
+ret <- UP(p)
+p2 <- ret$par
 ## updated value:
 print(p2)
 print(sum(abs(p2-p)))

@@ -8,7 +8,7 @@ mcmc_mpi(
   update,
   comm,
   swapDelay = 0,
-  swapFunc = pbdMPI_bcast_reduce_temperatures,
+  swapFunc = pbdMPI_swap_temperatures,
   initial.value = NULL,
   verbose = getOption("uqsa.verbose", FALSE)
 )

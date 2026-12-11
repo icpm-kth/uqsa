@@ -10,5 +10,5 @@ test_that("column works", {
 	names(y) <- rownames(mtcars)
 	expect_equal(x,y)
 	# no match: NULL
-	expect_null(column(mtcars,c("GEAR","CARB")))
+	suppressMessages(expect_null(column(mtcars,c("GEAR","CARB"))))
 })

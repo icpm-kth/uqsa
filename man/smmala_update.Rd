@@ -12,7 +12,8 @@ smmala_update(
   gprior = function(x) (-x),
   fisherInformation = fi(log10ParMapJac),
   fisherInformationPrior = 0,
-  parAcceptable = function(p) all(is.finite(p))
+  parAcceptable = function(p) all(is.finite(p)),
+  gradNormThreshold = 4
 )
 }
 \arguments{
@@ -42,6 +43,10 @@ prior distribution (or rather, the precision of the prior)}
 \item{parAcceptable}{a function that can be used to reject a
 proposal based on the values of the parameters alone (shortcut
 to rejection, sans simulation)}
+
+\item{gradNormThreshold}{when the norm of the gradient is bigger than
+this number, the gradient gets tempered (the direction is
+preserved)}
 }
 \value{
 a closure with the arguments: (parGiven, eps=1e-4), where
@@ -88,7 +93,8 @@ dprior <- dNormalPrior(values(m$Parameter),m$Parameter$stdv)
 gprior <- dNormalPrior(values(m$Parameter),m$Parameter$stdv)
 p <- mcmc_init(1.0,values(m$Parameter),s,ll,dprior,gll,gprior,FI)
 UP <- smmala_update(s,ll,dprior=dprior,gll,gprior=gprior,FI,solve(diag(m$Parameter$stdv)))
-p2 <- UP(p)
+ret <- UP(p)
+p2 <- ret$par
 ## updated value:
 print(p2)
 print(sum(abs(p2-p)))

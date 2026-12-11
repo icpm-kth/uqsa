@@ -152,7 +152,7 @@ rUniformPrior <- function(ll,ul){
 dNormalPrior <- function(mean,sd){
 	dprior <- function(x){
 		if (!is.matrix(x)) x <- t(x)
-		return(mvtnorm::dmvnorm(x,mean=mean, sigma = diag(sd)))
+		return(mvtnorm::dmvnorm(x,mean=as.numeric(mean), sigma = diag(sd)))
 	}
 	return(dprior)
 }
@@ -174,7 +174,7 @@ dNormalPrior <- function(mean,sd){
 gNormalPrior <- function(mean,sd){
 	dprior <- function(x){
 		return(
-			-1*(x-mean)/(sd^2)
+			-1*(as.numeric(x)-mean)/(sd^2)
 		)
 	}
 	return(dprior)

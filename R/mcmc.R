@@ -19,15 +19,20 @@
 #' @export
 #' @return a smaller version of S
 small <- function(S,L=attr(S,"logLikelihood"),verbose=getOption("uqsa.verbose",default=interactive())){
-	if (is.numeric(L)){
-		ACF <- acf(L,plot=verbose,lag.max=NROW(S))$acf
+	if (requireNamespace('hadron',quietly=TRUE) && is.numeric(L)){
+		res <- hadron::uwerr(data=L)
+		tau <- errors::set_errors(res$tauint,res$dtauint)
 	} else {
-		ACF <- rowMeans(apply(S,2,\(s) acf(s,plot=FALSE,lag.max=NROW(S))$acf))
+		if (is.numeric(L)){
+			ACF <- acf(L,plot=verbose,lag.max=NROW(S))$acf
+		} else {
+			ACF <- rowMeans(apply(S,2,\(s) acf(s,plot=FALSE,lag.max=NROW(S))$acf))
+		}
+		tau <- ceiling(sum(ACF[ACF>exp(-2)]))
 	}
-	tau <- ceiling(sum(ACF[ACF>exp(-2)]))
-	if (verbose) cli::cli_alert_info("auto-correlation: {tau}")
+	if (verbose) cli::cli_alert_info("auto-correlation: {format(tau,digits=1)}")
 	N <- NROW(S)
-	i <- seq(1,N,by=2*tau)
+	i <- seq(1,N,by=round(2*tau))
 	S <- S[i,]
 	if (is.numeric(L)) attr(S,"logLikelihood") <- L[i]
 	return(S)
@@ -176,7 +181,7 @@ mcmc_init <- function(beta,parMCMC,simulate,logLikelihood=ll,dprior=\(x) prod(rn
 	if(!is.null(gradLogLikelihood))
 		attr(parMCMC,"gradLogLikelihood") <- gradLogLikelihood(parMCMC)
 	if(!is.null(gprior))
-		attr(parMCMC,"gradLogPrior") <- gprior(parMCMC)
+		attr(parMCMC,"gradLogPrior") <- gprior(as.numeric(parMCMC))
 	class(parMCMC) <- "mcmcVariable"
 	return(parMCMC)
 }
@@ -256,11 +261,12 @@ mcmc <- function(update, initial.value=NULL, verbose=getOption("uqsa.verbose", i
 			cli::cli_progress_bar("mcmc",total=N)
 		}
 		for (i in seq(N)){
-			parMCMC <- update(parMCMC,eps)
+			ret <- update(parMCMC,eps)
+			parMCMC <- ret$par
 			ll[[i]] <- attr(parMCMC,"logLikelihood")
 			sample[i,] <- as.numeric(parMCMC)
 			b[i] <- attr(parMCMC,"beta")
-			a[i] <- attr(parMCMC,"accepted")
+			a[i] <- ret$accepted
 			A <- ((i-1)*A + a[i])/i
 			if (verbose && i%%10==0) {
 				cli::cli_progress_update(inc=10, status=sprintf("a: %i %%",round(A*100)))
@@ -343,6 +349,64 @@ pbdMPI_bcast_reduce_temperatures <- function(i, B, LL, H, r, comm, cs){
 }
 
 
+#' Neighboring ranks are found to swap temperatures with them
+#'
+#' Using this function, half of all ranks get the opportunity to swap
+#'
+#' Given a current log-likelihood, temperature and step-size, this
+#' function will determine which rank holds the next lower or higher
+#' beta value and attempts to swap the temperatuires between them.
+#'
+#' @param i MCMC iteration (for round-robin rank selection)
+#' @param B inverse temperature (parallel tempering)
+#' @param LL log-likelihood value of current point
+#' @param H algorithm's step size (often called epsilon in literature)
+#' @param r MPI rank
+#' @param comm MPI communicator
+#' @param cs MPI comm size
+#' @noRd
+#' @return a list: `list(B,H)` with the new (or unchanged) values
+#' @examples
+#' ## only in an MPI context
+#' \dontrun{
+#'   pbdMPI_swap_temperatures(
+#'     i,
+#'     betaValue,
+#'     LogLikelihoodValueL,
+#'     CurrentStepSize,
+#'     rank,
+#'     mpi_comm,
+#'     mpi_comm_size
+#'   )
+#' }
+pbdMPI_swap_temperatures <- function(i, B, LL, H, r, comm, cs){
+	if (!requireNamespace("pbdMPI",quietly=TRUE)) stop("this functions requires that pbdMPI is installed.")
+	allB <- unlist(pbdMPI::allgather(B,comm=comm))
+	ord <- order(allB)
+	pos <- match(r+1,ord)
+	pm <- 2*(pos%%2 != i%%2)-1
+	partner <- pos + pm
+
+	ret <- list(B=B,H=H)
+	if (1 <= partner && partner <= cs){ # attempt the swap
+		xr <- ord[partner]-1
+		xrB  <- allB[xr+1]
+		xrLL <- pbdMPI::sendrecv(LL, rank.dest=xr, rank.source = xr, comm = comm)
+		xrH  <- pbdMPI::sendrecv(H, rank.dest=xr, rank.source = xr, comm = comm)
+		if (r < xr){
+			decision <- change_temperature(B,LL,xrB,xrLL)
+			pbdMPI::send(decision, rank.dest = xr, comm = comm)
+		} else {
+			decision <- pbdMPI::recv(rank.source = xr, comm = comm)
+		}
+		if (isTRUE(decision)){
+			ret <- list(B=xrB,H=xrH)
+		}
+	}
+	return(ret)
+}
+
+
 #' Creates the MPI version of an MCMC sampler
 #'
 #' this version of the MCMC function returns a Markov chain closure
@@ -388,7 +452,7 @@ pbdMPI_bcast_reduce_temperatures <- function(i, B, LL, H, r, comm, cs){
 #'   ## prepare the update functions
 #'   pt_mcmc <- mcmc_mpi(update, comm, swapDelay=0, swapFunc=pbdMPI_bcast_reduce_temperatures)
 #' }
-mcmc_mpi <- function(update, comm, swapDelay=0, swapFunc=pbdMPI_bcast_reduce_temperatures, initial.value=NULL, verbose=getOption("uqsa.verbose",FALSE)){
+mcmc_mpi <- function(update, comm, swapDelay=0, swapFunc=pbdMPI_swap_temperatures, initial.value=NULL, verbose=getOption("uqsa.verbose",FALSE)){
 	if (is.null(initial.value) || inherits(initial.value,"mcmcVariable")){
 		if (as.logical(verbose)) cli::cli_alert_info("Markov chain will start with provided initial position, by default.")
 	} else {
@@ -407,20 +471,18 @@ mcmc_mpi <- function(update, comm, swapDelay=0, swapFunc=pbdMPI_bcast_reduce_tem
 		swaps <- logical(N)
 		h <- numeric(N)
 		for (i in seq(N)){
-			parMCMC <- update(parMCMC,eps)
+			ret <- update(parMCMC,eps)
+			parMCMC <- ret$par
 			sample[i,] <- as.numeric(parMCMC)
 			LL <- attr(parMCMC,"logLikelihood")
 			B <- attr(parMCMC,"beta")
-			a[i] <- attr(parMCMC,"accepted")
+			a[i] <- ret$accepted
 			ll[i] <- LL
 			b[i]  <- B
 			h[i] <- eps
-			for (j in seq(0,cs-1)){
-				res <- swapFunc(j,B,LL,eps,r,comm,cs)
-				B <- res$B
-				LL <- res$LL
-				eps <- res$H
-			}
+			res <- swapFunc(i,B,LL,eps,r,comm,cs)
+			B <- res$B
+			eps <- res$H
 			attr(parMCMC,"beta") <- B
 			attr(parMCMC,"logLikelihood") <- LL
 			swaps[i] <- (B != b[i])
@@ -695,7 +757,7 @@ gatherReplicas <- function(files){
 #' B <- t(A) + A
 #' print(is.invertible(B))
 is.invertible <- function(G=NULL,abs_tol=1e-11){
-	return(!is.null(G) && is.numeric(G) && is.matrix(G) && all(dim(G)>0) && !any(is.na(G)) && all(is.finite(G)) && isSymmetric(G) && rcond(G) > abs_tol)
+	return(isTRUE(!is.null(G) && is.numeric(G) && is.matrix(G) && all(dim(G)>0) && !any(is.na(G)) && all(is.finite(G)) && isSymmetric(G) && rcond(G) > abs_tol))
 }
 
 dmvnorm <- function(x,mean,precision){
@@ -722,17 +784,57 @@ rmvnorm <- function(mean,precision){
 	return(x)
 }
 
+smmala_prep <- function(beta, parMCMC, R0, G0, eps = 1e-2, C = 1e2){
+	fi <- parMCMC %@% "fisherInformation"
+	gradL <- parMCMC %@% "gradLogLikelihood"
+	gradP <- parMCMC %@% "gradLogPrior"
+	G <- (beta^2 * fi) + G0
+	R <- NULL
+	if (all(is.finite(G))){
+		R <- tryCatch(chol(G), error = function(e) NULL)
+	}
+	if (is.null(R) || (min(diag(R)) / max(diag(R)))^2 < 1e-11) {
+		R <- R0
+		g <- as.numeric(gradP)
+	} else {
+		g <- as.numeric(beta * gradL + gradP)
+	}
+	y <- backsolve(R, g, transpose = TRUE)
+	G_1_g <- backsolve(R, y)
+	n <- 1 + eps*sqrt(sum(y^2))/(2*C)
+	mu <- as.numeric(parMCMC) + 0.5 * eps * G_1_g / n
+	k <- length(mu)
+	log_det_prec <- 2 * sum(log(diag(R))) - k * log(eps)
+	names(mu) <- names(parMCMC)
+	list(R = R, mu = mu, eps = eps, log_det_prec = log_det_prec)
+}
+
+smmala_propose <- function(prep){
+	p <- prep$mu + sqrt(prep$eps) * backsolve(prep$R, rnorm(length(prep$mu)))
+	names(p) <- names(prep$mu)
+	return(p)
+}
+
+smmala_log_density <- function(parTarget, prep){
+	k <- length(prep$mu)
+	r_xm <- as.numeric(prep$R %*% (as.numeric(parTarget) - prep$mu))
+	quad <- sum(r_xm^2) / prep$eps
+	return(0.5 * (-k * log(2 * pi) + prep$log_det_prec - quad))
+}
+
 #' Makes an SMMALA move
 #'
-#' The Simiplified Manifold Metropolis Adjusted Langevin Algorithm uses a
-#' move instriction that uses a Gaussian kernel that is shifted away
-#' from the current point
+#' The Simiplified Manifold Metropolis Adjusted Langevin Algorithm makes
+#' moves using a Gaussian kernel that is shifted away
+#' from the current point.
 #'
 #' @noRd
 #' @param beta inverse temperature (parallel tempering)
 #' @param parGiven given point
+#' @param C temper the gradient move
 #' @return SMMALA proposal point
-smmala_move <- function(beta,parGiven,fisherInformationPrior,eps=1e-2){
+smmala_move <- function(beta,parGiven,fisherInformationPrior,eps=1e-2,C=1e2){
+	## eps is h^2 in the normal notation of the algorithm
 	stopifnot(parGiven %has% c("fisherInformation","gradLogLikelihood","gradLogPrior"))
 	stopifnot(!is.null(beta) && !any(is.na(beta)) && is.finite(beta))
 	fiGiven <- parGiven %@% "fisherInformation"
@@ -741,15 +843,18 @@ smmala_move <- function(beta,parGiven,fisherInformationPrior,eps=1e-2){
 	G0 <- fisherInformationPrior
 	G <- (beta^2*fiGiven)+G0
 	stopifnot(!is.null(G) && is.matrix(G))
-	if (isTRUE(is.invertible(G))){
-		g <- solve(G,as.numeric(beta*gradLGiven+gradPGiven))
+	if (is.invertible(G)){
+		g <- as.numeric(beta*gradLGiven+gradPGiven)
+		G_1_g <- solve(G,g)
 	} else {
 		stopifnot(is.matrix(G0) && isSymmetric(G0))
-		g <- solve(G0,gradPGiven)
+		g <- gradPGiven
+		G_1_g <- solve(G0,gradPGiven)
 		G <- G0
 	}
+	n <- 1+eps*sqrt(t(g) %*% G_1_g)/(2*C)
 	parProposal <- rmvnorm(
-		mean=parGiven+0.5*eps*g,
+		mean=parGiven+0.5*eps*G_1_g/n,
 		precision=G/eps
 	)
 	names(parProposal) <- names(parGiven)
@@ -766,7 +871,7 @@ smmala_move <- function(beta,parGiven,fisherInformationPrior,eps=1e-2){
 #' @param beta inverse temperature (parallel tempering)
 #' @param parGiven given point
 #' @return SMMALA proposal point
-smmala_move_density <- function(beta,parProposal,parGiven,fisherInformationPrior,eps=1e-2){
+smmala_move_density <- function(beta,parProposal,parGiven,fisherInformationPrior,eps=1e-2,C=1e2){
 	stopifnot(parGiven %has% c("fisherInformation","gradLogLikelihood","gradLogPrior"))
 	stopifnot(!is.null(beta) && !any(is.na(beta)) && is.finite(beta))
 	fiGiven <- parGiven %@% "fisherInformation"
@@ -775,17 +880,20 @@ smmala_move_density <- function(beta,parProposal,parGiven,fisherInformationPrior
 	G0 <- fisherInformationPrior
 	G <- (beta^2*fiGiven)+G0
 	stopifnot(!is.null(G) && is.matrix(G))
-	if (isTRUE(is.invertible(G))){ # isTRUE has some additional safety for breakage cases we didn't consider
-		g <- solve(G,beta*gradLGiven+gradPGiven)
+	if (is.invertible(G)){
+		g <- as.numeric(beta*gradLGiven+gradPGiven)
+		G_1_g <- solve(G,g)
 	} else {
 		stopifnot(is.matrix(G0) && isSymmetric(G0))
-		g <- solve(G0,gradPGiven)
+		g <- gradPGiven
+		G_1_g <- solve(G0,gradPGiven)
 		G <- G0
 	}
+	n <- 1+eps*sqrt(t(g) %*% G_1_g)/(2*C)
 	return(
 		dmvnorm(
 			as.numeric(parProposal),
-			mean=as.numeric(parGiven+0.5*eps*g),
+			mean=as.numeric(parGiven+0.5*eps*G_1_g/n),
 			precision=G/eps
 		)
 	)
@@ -841,7 +949,8 @@ smmala_move_density <- function(beta,parProposal,parGiven,fisherInformationPrior
 #' dprior <- dNormalPrior(values(m$Parameter),m$Parameter$stdv)
 #' p <- mcmc_init(1.0,values(m$Parameter),s,ll,dprior)
 #' UP <- metropolis_update(s,ll,dprior=dprior,Sigma=diag(m$Parameter$stdv)^2)
-#' p2 <- UP(p)
+#' ret <- UP(p)
+#' p2 <- ret$par
 #' ## updated value:
 #' print(p2)
 #' print(sum(abs(p2-p)))
@@ -865,8 +974,7 @@ metropolis_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm
 			priorProposal <- dprior(parProposal)
 			attr(parProposal,"prior") <- priorProposal
 			if (priorProposal == 0.0 || !parAcceptable(parProposal)) {
-				attr(parGiven,"accepted") <- FALSE
-				return(parGiven)
+				return(list(par=parGiven,accepted=FALSE))
 			}
 			attr(parProposal,"simulations") <- simulate(parProposal)
 			llProposal <- logLikelihood(parProposal)
@@ -879,11 +987,9 @@ metropolis_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm
 			if (is.null(L)) warning("Likelihood is NULL; llProposal: ",llProposal," llGiven: ",llGiven," beta: ",beta," L:",L,"\n")
 			P <- priorProposal/priorGiven
 			if (!is.null(L) && !is.null(P) && is.finite(L) && is.finite(P) && runif(1) < L*P){
-				attr(parProposal,"accepted") <- TRUE
-				return(parProposal)
+				return(list(par=parProposal,accepted=TRUE))
 			} else {
-				attr(parGiven,"accepted") <- FALSE
-				return(parGiven)
+				return(list(par=parGiven,accepted=FALSE))
 			}
 		}
 	} else {
@@ -899,8 +1005,7 @@ metropolis_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm
 			priorProposal <- dprior(parProposal)
 			attr(parProposal,"prior") <- priorProposal
 			if (priorProposal < 1e-15*priorGiven+1e-15 || !parAcceptable(parProposal)) {
-				attr(parGiven,"accepted") <- FALSE
-				return(parGiven)
+				return(list(par=parGiven,accepted=FALSE))
 			}
 			attr(parProposal,"simulations") <- simulate(parProposal)
 			llProposal <- logLikelihood(parProposal)
@@ -908,15 +1013,14 @@ metropolis_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm
 				warning(sprintf("metropolis update encountered an invalid likelihood value: %f\n",llProposal[1]))
 			}
 			attr(parProposal,"logLikelihood") <- llProposal
+			class(parProposal) <- class(parGiven)
 			L <- exp(beta*(llProposal - llGiven))
 			if (is.null(L)) warning("Likelihood is NULL; llProposal: ",llProposal," llGiven: ",llGiven," beta: ",beta," L:",L,"\n")
 			P <- priorProposal/priorGiven
 			if (!is.null(L) && !is.null(P) && is.finite(L) && is.finite(P) && runif(1) < L*P){
-				attr(parProposal,"accepted") <- TRUE
-				return(parProposal)
+				return(list(par=parProposal,accepted=TRUE))
 			} else {
-				attr(parGiven,"accepted") <- FALSE
-				return(parGiven)
+				return(list(par=parGiven,accepted=FALSE))
 			}
 		}
 	}
@@ -1124,6 +1228,9 @@ fi <- function(parMapJac=\(x) diag(1,length(x),length(x))){
 #' @param parAcceptable a function that can be used to reject a
 #'     proposal based on the values of the parameters alone (shortcut
 #'     to rejection, sans simulation)
+#' @param gradNormThreshold when the norm of the gradient is bigger than
+#'     this number, the gradient gets tempered (the direction is
+#'     preserved)
 #' @return a closure with the arguments: (parGiven, eps=1e-4), where
 #'     `parGiven` is the current position of the Markov chain (a
 #'     numeric vector, with attributes), and `eps` the current step
@@ -1142,25 +1249,27 @@ fi <- function(parMapJac=\(x) diag(1,length(x),length(x))){
 #' gprior <- dNormalPrior(values(m$Parameter),m$Parameter$stdv)
 #' p <- mcmc_init(1.0,values(m$Parameter),s,ll,dprior,gll,gprior,FI)
 #' UP <- smmala_update(s,ll,dprior=dprior,gll,gprior=gprior,FI,solve(diag(m$Parameter$stdv)))
-#' p2 <- UP(p)
+#' ret <- UP(p)
+#' p2 <- ret$par
 #' ## updated value:
 #' print(p2)
 #' print(sum(abs(p2-p)))
-smmala_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm(x)), gradLogLikelihood=gllf(log10ParMapJac), gprior=\(x) (-x), fisherInformation=fi(log10ParMapJac), fisherInformationPrior=0, parAcceptable=\(p) all(is.finite(p))){
+smmala_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm(x)), gradLogLikelihood=gllf(log10ParMapJac), gprior=\(x) (-x), fisherInformation=fi(log10ParMapJac), fisherInformationPrior=0, parAcceptable=\(p) all(is.finite(p)), gradNormThreshold=1e2){
+	G0 <- fisherInformationPrior
+	R0 <- chol(fisherInformationPrior)
+	C <- gradNormThreshold
 	U <- function(parGiven, eps=1e-4){
 		stopifnot(parGiven %has% c("logLikelihood","prior","fisherInformation","gradLogLikelihood","gradLogPrior"))
-		fp <- fisherInformationPrior
-		stopifnot(is.matrix(fp) && isSymmetric(fp))
 		beta <- attr(parGiven,"beta") %otherwise% 1.0
 		llGiven <- attr(parGiven,"logLikelihood")
 		priorGiven <- attr(parGiven,"prior")
+		prepGiven <- smmala_prep(beta, parGiven, R0, G0, eps, C)
 		n <- length(parGiven)
 		## the very important step: suggest a successor to parGiven and simulate the model
-		parProposal <- smmala_move(beta,parGiven,fp,eps)
+		parProposal <- smmala_propose(prepGiven) #smmala_move(beta,parGiven,G0,eps)
 		priorProposal <- dprior(parProposal)
 		if (priorProposal < 1e-15*priorGiven+1e-15 || !parAcceptable(parProposal)){
-			attr(parGiven,"accepted") <- FALSE
-			return(parGiven)
+			return(list(par=parGiven,accepted=FALSE))
 		}
 		attr(parProposal,"simulations") <- simulate(parProposal)
 		llProposal <- logLikelihood(parProposal)
@@ -1172,20 +1281,19 @@ smmala_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm(x))
 		attr(parProposal,"prior") <- priorProposal
 		attr(parProposal,"fisherInformation") <- fisherInformation(parProposal)
 		attr(parProposal,"gradLogLikelihood") <- gradLogLikelihood(parProposal)
-		attr(parProposal,"gradLogPrior") <- gprior(parProposal)
+		attr(parProposal,"gradLogPrior") <- gprior(as.numeric(parProposal))
 		class(parProposal) <- class(parGiven)
-		fwdDensity <- smmala_move_density(beta,parProposal,parGiven,fp,eps)
-		bwdDensity <- smmala_move_density(beta,parGiven,parProposal,fp,eps)
+		prepProposal <- smmala_prep(beta, parProposal, R0, G0, eps, C)
+		fwdLogDensity <- smmala_log_density(parProposal,prepGiven)
+		bwdLogDensity <- smmala_log_density(parGiven,prepProposal)
 		L <- exp(beta*(llProposal - llGiven)) %otherwise% 0.0
 		P <- priorProposal/priorGiven %otherwise% 0.0
-		K <- bwdDensity/fwdDensity %otherwise% 0.0
+		K <- exp(bwdLogDensity - fwdLogDensity) %otherwise% 0.0
 		flush.console()
 		if (is.finite(L) && is.finite(K) && is.finite(P) && runif(1) < L * P * K){
-			attr(parProposal,"accepted") <- TRUE
-			return(parProposal)
+			return(list(par=parProposal,accepted=TRUE))
 		} else {
-			attr(parGiven,"accepted") <- FALSE
-			return(parGiven)
+			return(list(par=parGiven,accepted=FALSE))
 		}
 	}
 	attr(U,"algorithm") <- "smmala"
@@ -1685,7 +1793,7 @@ smmala_init <- function(x,m,o=as_ode(m,cla=TRUE),ex=experiments(m,o), comm=0, be
 		parMap <- identity
 		parMapJac <- diag(rep(1.0,length(x)))
 	}
-	if (missing(comm)){
+	if (NO_MPI_CONTEXT){
 		s <- simulator.c(ex,o,parMap=parMap,omit=0)
 	} else {
 		s <- simfi(ex,o,parMap=parMap,omit=0)
@@ -1975,7 +2083,7 @@ metropolis_init <- function(x,m,o=as_ode(m,cla=FALSE),ex=experiments(m,o), beta=
 #'     h <- tune_step_size(rwm,p,N=20,iter.max=1)
 #'   }
 #'   options(opt)
-tune_step_size <- function(MCMC,parMCMC=attr(MCMC,"init"),target_acceptance=0.25, iter.max=6, h=1e-4, N=100, verbose=getOption("uqsa.verbose", interactive())){
+tune_step_size <- function(MCMC,parMCMC=attr(MCMC,"init"),target_acceptance=0.7, iter.max=6, h=1e-4, N=100, verbose=getOption("uqsa.verbose", interactive())){
 	A <- target_acceptance
 	for (i in seq(iter.max)){
 		if (verbose) cli::cli_progress_step("iteration {i}/{iter.max}")

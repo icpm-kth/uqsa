@@ -235,7 +235,7 @@ load_system(
 		old_path_hash = current_path_hash;
 	}
 	gsl_odeiv2_system sys={NULL,NULL,0,NULL};
-	size_t n,l;
+	size_t n;
 	size_t m=strlen(model_name);
 	char *symbol_name=malloc(m+32); // symbol name in .so
 	char *suffix=pcpy(symbol_name,model_name,m);
@@ -294,14 +294,14 @@ load_system(
 		return sys; // just in case error fails for some reason
 	}
 	n=ODE_vf(0,NULL,NULL,NULL);
-	l=ODE_default(0,NULL);
 	sys.function=ODE_vf;
 	sys.jacobian=ODE_jac;
 	sys.dimension=n;
-	double *p=malloc(sizeof(double)*l);
-	ODE_default(0,p);
-	sys.params=p;
-	free(symbol_name);
+	// We could allocate memory here, but, it is too hard to track ownership, it turned out.
+	/* double *p=malloc(sizeof(double)*l); */
+	/* ODE_default(0,p); */
+	/* sys.params=p; */
+	/* free(symbol_name); */
 	return sys;
 }
 
@@ -540,12 +540,11 @@ void transition_matrix(gsl_matrix *Ji, /* the jacobian at t=ti */
   gsl_matrix_free(W);
 }
 
-int sensitivityApproximation(double t0, gsl_vector *t, gsl_vector *p, gsl_matrix *Y, double *dYdp, double *dFdp, struct sensApproxMem M)
+int sensitivityApproximation(double t0, gsl_vector *t, gsl_vector *p, gsl_matrix *Y, double *dFdp, struct sensApproxMem M)
 {
 	int j,k;
 	size_t m=t->size;
-	size_t n=Y->size2;
-	size_t l=p->size;
+	size_t l=p->size; 
 	int f=ODE_func(0,NULL,NULL,NULL);
 	double tj,tj_1=t0,delta_t;
 	gsl_vector_view col, diag;
@@ -556,7 +555,7 @@ int sensitivityApproximation(double t0, gsl_vector *t, gsl_vector *p, gsl_matrix
 	gsl_matrix *S_AB=M.S_AB;
 	gsl_permutation *P=M.P;
 	gsl_matrix *FA=M.FA;
-	gsl_matrix_view SY, SF; /* sensitivity matrices (array-views) */
+	gsl_matrix_view SF; /* sensitivity matrices (array-views) */
 	int sign;
 	const double *y;
 	int status=GSL_SUCCESS;
@@ -592,9 +591,6 @@ int sensitivityApproximation(double t0, gsl_vector *t, gsl_vector *p, gsl_matrix
 		gsl_matrix_memcpy(M.Sy,B);
 		gsl_blas_dgemm(CblasNoTrans, CblasNoTrans, 1.0, E, S_AB, -1.0, M.Sy);         /* S is now the piece-wise-constant approximation of the sensitivity */
 		/* write result to output buffer: */
-		SY=gsl_matrix_view_array(dYdp+n*l*j,l,n);
-		gsl_matrix_transpose_memcpy(&(SY.matrix),M.Sy);
-
 		ODE_funcJac(tj,y,FA->data,p->data);
 		ODE_funcJacp(tj,y,M.Sf->data,p->data);
 
@@ -605,6 +601,38 @@ int sensitivityApproximation(double t0, gsl_vector *t, gsl_vector *p, gsl_matrix
 		if (status) Rprintf("[gsl_matrix_transpose_memcpy] %s\n",gsl_strerror(status));
 	}
 	return GSL_SUCCESS;
+}
+
+// checks the dimensions of data/stdv, regardless hwo they were passed from R
+static int check_dimensions(
+	Rdata x,           // eitehr the data matrix, or the errors (standard error, or standard deviation of the mean of raw data)
+	R_xlen_t n,        // number of observables (rows of data)
+	R_xlen_t nt,       // number of time-points (observation times)
+	const char *label, // which thing is this? for error messages
+	const char *caller // function that called this check
+) {
+	if (isMatrix(x)) {
+		if (nrows(x) != n || ncols(x) != nt) {
+			REprintf("[%s] %s has dimensions (%d x %d), expected (%td x %td).\n",
+			         caller, label, nrows(x), ncols(x), n, nt);
+			return 0;
+		}
+	} else {
+		if (XLENGTH(x) != n * nt) {
+			REprintf("[%s] %s has length %td, expected %td (n=%td * nt=%td).\n",
+			         caller, label, XLENGTH(x), n * nt, n, nt);
+			return 0;
+		}
+	}
+	return 1;
+}
+
+// is a data point missing, i.e. some variation of NA, NaN, of Inf in the standard error
+inline static int missing(
+	double d, // data point
+	double s  // standard error
+){
+	return isnan(d) || isnan(s) || isinf(s) || fabs(s) < 1e-15;
 }
 
 /* experiment: one experiment, with data and standard error        */
@@ -631,8 +659,8 @@ double logLikelihood(Rdata experiment, double *f){
 	for (i=0;i<n*nt;i++){
 		d = REAL(data)[i];
 		s = REAL(stdv)[i];
-		C = (isnan(d) || isinf(s) || s==0.0) ? 0.0 : log(2*M_PI*s*s);
-		ll+= (isnan(d) || isinf(s) || s==0.0) ? 0.0 : (gsl_pow_2((f[i]-d)/s) + C);
+		C = (missing(d,s)) ? 0.0 : log(2*M_PI*s*s);
+		ll+= (missing(d,s)) ? 0.0 : (gsl_pow_2((f[i]-d)/s) + C);
 	}
 	return -0.5*ll;
 }
@@ -662,32 +690,34 @@ int gradLogLikelihood(double *gll, Rdata experiment, double *func, double *funcS
 	Rdata time=from_list(experiment,"time times t outputTimes");
 	R_xlen_t nt=length(time);
 	int n=v->size;
-	gsl_vector_view d,s,g,f;
+	if (!check_dimensions(data, (R_xlen_t) n, nt, "data", __func__)) return 1;
+	if (!check_dimensions(stdv, (R_xlen_t) n, nt, "stdv", __func__)) return 2;
+	gsl_vector_view g;
 	gsl_matrix_view Sf;
+	const double *d_ptr, *s_ptr, *f_ptr;
+	double d,s,f;
 	//gsl_vector *v=gsl_vector_alloc(n);
 	int i,j;
 	int status = GSL_SUCCESS;
 	g = gsl_vector_view_array(gll,m);
 	gsl_vector_set_zero(&(g.vector));
 	for (j=0;j<nt;j++){
-		d = gsl_vector_view_array(REAL(data)+(j*n),n);
-		s = gsl_vector_view_array(REAL(stdv)+(j*n),n);
+		d_ptr = REAL(data)+(j*n);
+		s_ptr = REAL(stdv)+(j*n);
+		f_ptr = func+(j*n); //f = gsl_vector_view_array(func+(j*n),n);
+		Sf = gsl_matrix_view_array(funcSens+(j*n*m),m,n);
 		for (i=0;i<n;i++) {
-			// because we divide by s ...
-			if (isnan(gsl_vector_get(&d.vector,i))||isnan(gsl_vector_get(&s.vector,i))||fabs(gsl_vector_get(&s.vector,i))<1e-15){
-				gsl_vector_set(&d.vector,i,0.0);
-				gsl_vector_set(&s.vector,i,INFINITY);
+			d = d_ptr[i];
+			s = s_ptr[i];
+			f = f_ptr[i];
+			if (missing(d,s)){
+				gsl_vector_set(v,i,0.0);
+			} else {
+				gsl_vector_set(v,i,(d-f)/(s*s));
 			}
 		}
-		f = gsl_vector_view_array(func+(j*n),n);
-		Sf = gsl_matrix_view_array(funcSens+(j*n*m),m,n);
-		gsl_vector_memcpy(v,&d.vector);
-		gsl_vector_sub(v,&f.vector);
-		gsl_vector_div(v,&s.vector);
-		gsl_vector_div(v,&s.vector); // v = ((d-f)/(sd*sd))
 		status |= gsl_blas_dgemv(CblasNoTrans, 1.0, &(Sf.matrix), v, 1.0, &(g.vector));
 	}
-	//gsl_vector_free(v);
 	return status;
 }
 
@@ -716,33 +746,37 @@ int FisherInformation(double *FI, Rdata experiment, double *funcSens, gsl_matrix
 	R_xlen_t nt=length(time);
 	size_t n=Sf_sd->size2; //ODE_func(0,NULL,NULL,NULL);
 	size_t m=Sf_sd->size1;
-	gsl_vector_view s,row;
+	size_t np=ODE_default(0,NULL);
+	if (!check_dimensions(data, (R_xlen_t) n, nt, "data", __func__)) return 1;
+	if (!check_dimensions(stdv, (R_xlen_t) n, nt, "stdv", __func__)) return 2;
 	gsl_matrix_view Sf,fi;
 	//gsl_matrix *Sf_sd=gsl_matrix_alloc(m,n);
-	int i,j;
+	int i,j,r;
 	int status = GSL_SUCCESS;
+	const double *d_ptr, *s_ptr;
+	double d,s,val;
+	int is_na;
 	//gsl_matrix_set_zero(Sf_sd);
 	fi = gsl_matrix_view_array(FI,m,m);
 	gsl_matrix_set_zero(&(fi.matrix));
 	for (j=0;j<nt;j++){
-		s = gsl_vector_view_array(REAL(stdv)+(j*n),n);
+		d_ptr = REAL(data) + (j*n);
+		s_ptr = REAL(stdv) + (j*n);
+		Sf = gsl_matrix_view_array(funcSens+(j*n*np),m,n);
+		//s = gsl_vector_view_array(REAL(stdv)+(j*n),n);
 		for (i=0;i<n;i++) {
+			d = d_ptr[i];
+			s = s_ptr[i];
+			is_na = missing(d,s);
 			// because we divide by s ...
-			if (isnan(gsl_vector_get(&s.vector,i)) || fabs(gsl_vector_get(&s.vector,i))<1e-15){
-				gsl_vector_set(&s.vector,i,INFINITY);
+			for (r=0;r<m;r++){
+				val = is_na ? 0.0 : (gsl_matrix_get(&Sf.matrix,r,i)/s);
+				if (!isfinite(val) || fabs(val) > 1e150) val=0;
+				gsl_matrix_set(Sf_sd,r,i,val);
 			}
-		}
-		Sf = gsl_matrix_view_array(funcSens+(j*n*m),m,n);
-		if (gsl_matrix_memcpy(Sf_sd,&Sf.matrix) != GSL_SUCCESS){
-			REprintf("[%s] memcpy didn't work for Sf.matrix(%zu,%zu).",__func__,(&Sf.matrix)->size1,(&Sf.matrix)->size2);
-		}
-		for (i=0;i<m;i++) {
-			row = gsl_matrix_row(Sf_sd,i);
-			gsl_vector_div(&row.vector,&s.vector);
 		}
 		status |= gsl_blas_dgemm(CblasNoTrans, CblasTrans, 1.0, Sf_sd, Sf_sd, 1.0, &(fi.matrix));
 	}
-	//gsl_matrix_free(Sf_sd);
 	return status;
 }
 
@@ -801,25 +835,21 @@ r_gsl_odeiv2_outer_fi(
 	struct event *ev=NULL;
 	double *f;
 	gsl_vector_view p;
-	double *sy_k=NULL, *sf_k=NULL;
+	double *sf_k=NULL;
 	Rdata FI=R_NilValue, gll=R_NilValue, ll=R_NilValue;
 	gsl_odeiv2_system sys = load_system(model_name, model_so); /* also sets ODE_*() functions */
 	if (sys.dimension == 0 || ODE_default==NULL || ODE_init==NULL){
 		REprintf("[%s] loading model has failed (system dimension: «%zu»).\n",__func__,sys.dimension);
 		UNPROTECT(1); /* res_list */
-		if (sys.params) free(sys.params);
 		return R_NilValue;
 	}
 	gsl_matrix *P = params_alloc(experiments);
-	if (P) {
-		free(sys.params);
-		sys.params = NULL;
-	}
 	gsl_matrix *Y0 = init_alloc(sys,P);
 	size_t nf = ODE_func ? abs(ODE_func(0,NULL,NULL,NULL)):0;
 	size_t ny = sys.dimension;
 	size_t np = P->size2;
-	gsl_matrix *Sf_sd=gsl_matrix_alloc(np,nf);
+	size_t n_par = (0<nrows(parameters) && nrows(parameters)<=np)?nrows(parameters):np;
+	gsl_matrix *Sf_sd=gsl_matrix_alloc(n_par,nf);
 	gsl_vector *v=gsl_vector_alloc(nf);
 	struct sensApproxMem saMem = sensApproxMemAlloc(ny,np,nf);
 	gsl_odeiv2_driver *driver = gsl_odeiv2_driver_alloc_y_new(&sys,T,h,abs_tol,rel_tol);
@@ -830,9 +860,7 @@ r_gsl_odeiv2_outer_fi(
 		t0 = asReal(from_list(VECTOR_ELT(experiments,i),"intial_time initialTime t0 T0"));
 		ev = event_from_R(from_list(VECTOR_ELT(experiments,i),"event events scheduledEvents scheduledEvent scheduled_event"));
 		initial_value = gsl_matrix_row(Y0,i);
-		if (P){
-			sys.params = gsl_matrix_ptr(P,i,0);
-		}
+		sys.params = gsl_matrix_ptr(P,i,0);
 		nt = length(t);
 		time=gsl_vector_view_array(REAL(t),nt);
 		ny = Y0->size2;
@@ -846,11 +874,10 @@ r_gsl_odeiv2_outer_fi(
 		/* For this reason, the switch statement has no breaks.*/
 		switch(OUTPUTS){ /* with fall-through on purpose */
 		case output_fisher_information:
-			FI=PROTECT(alloc3DArray(REALSXP,np,np,M));
+			FI=PROTECT(alloc3DArray(REALSXP,n_par,n_par,M));
 			/* fall through */
 		case output_grad_log_likelihood:
 			gll=PROTECT(allocMatrix(REALSXP,np,M));        /* gradient of log-likelihood */
-			sy_k=malloc(sizeof(double)*ny*np*nt);          /* sensitivity of state: d state/dp */
 			sf_k=malloc(sizeof(double)*nf*np*nt);          /* sensitivity of  func: d  func/dp */
 			/* fall through */
 		case output_log_likelihood:
@@ -888,11 +915,11 @@ r_gsl_odeiv2_outer_fi(
 					}
 				}
 				if (OUTPUTS<=output_grad_log_likelihood){
-					sensitivityApproximation(t0,&(time.vector),&(p.vector),&(y.matrix),sy_k,sf_k,saMem);
+					sensitivityApproximation(t0,&(time.vector),&(p.vector),&(y.matrix),sf_k,saMem);
 				}
 				switch(OUTPUTS){
 				case output_fisher_information:
-					FisherInformation(REAL(FI)+(k*np*np),VECTOR_ELT(experiments,i),sf_k,Sf_sd);
+					FisherInformation(REAL(FI)+(k*n_par*n_par),VECTOR_ELT(experiments,i),sf_k,Sf_sd);
 					/* fall through */
 				case output_grad_log_likelihood:
 					gradLogLikelihood(REAL(gll)+(k*np),VECTOR_ELT(experiments,i),REAL(func)+(k*nf*nt),sf_k,np,v);
@@ -903,7 +930,7 @@ r_gsl_odeiv2_outer_fi(
 			} else {
 				switch(OUTPUTS){
 				case output_fisher_information:
-					if (np>0) memset(REAL(FI)+(k*np*np),0,sizeof(double)*np*np);
+					if (np>0) memset(REAL(FI)+(k*n_par*n_par),0,sizeof(double)*n_par*n_par);
 					/* fall through */
 				case output_grad_log_likelihood:
 					if (np>0) memset(REAL(gll)+(k*np),0,sizeof(double)*np);
@@ -914,7 +941,6 @@ r_gsl_odeiv2_outer_fi(
 			}
 		}
 		if (OUTPUTS<=output_grad_log_likelihood){
-			free(sy_k);
 			free(sf_k);
 		}
 		yf_list=PROTECT(NEW_LIST(8));
@@ -962,9 +988,6 @@ r_gsl_odeiv2_outer_fi(
 	} // experiments: 0 to N-1
 	sensApproxMemFree(saMem); /* frees the memory of temporary matrices of sensitivity approximation */
 	UNPROTECT(1); /* res_list */
-	if (!P && sys.params) { // P was not used to override the default parameters.
-		free(sys.params);
-	}
 	gsl_odeiv2_driver_free(driver);
 	gsl_matrix_free(P);
 	gsl_matrix_free(Y0);
@@ -1030,7 +1053,6 @@ r_gsl_odeiv2_outer_CRNN(
 		UNPROTECT(1); /* res_list */
 		return R_NilValue;
 	}
-	free(sys.params); /* auto-allocated by load system */
 	sys.params = &p;
 	size_t nf = abs(ODE_func(0,NULL,NULL,NULL));
 	size_t ny = sys.dimension;

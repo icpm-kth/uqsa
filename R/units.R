@@ -425,11 +425,11 @@ unit_verbose <- function(unit){
 	if (length(txtUnit)!=1) warning("There must be exactly one unit to convert.")
 	if (nzchar(Sys.which("units"))){
 		f <- system2(
-			command="units",
+			command=Sys.which("units"),
 			args=c(
 				"-t",
-				sprintf("'%s'",as.character(txtUnit)),
-				sprintf("'%s'",as.character(paste(target,collapse="")))
+				shQuote(as.character(txtUnit)),
+				shQuote(as.character(paste(target,collapse="")))
 			),
 			stdout=TRUE,
 			stderr=TRUE
