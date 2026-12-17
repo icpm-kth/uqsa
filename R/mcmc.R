@@ -257,6 +257,9 @@ mcmc <- function(update, initial.value=NULL, verbose=getOption("uqsa.verbose", i
 		b <- numeric(N)
 		a <- logical(N)
 		A <- 0
+		MODE <- character(N)
+		cpuSeconds <- numeric(N)
+		simSuccess <- numeric(N)
 		if (verbose) {
 			cli::cli_progress_bar("mcmc",total=N)
 		}
@@ -267,6 +270,8 @@ mcmc <- function(update, initial.value=NULL, verbose=getOption("uqsa.verbose", i
 			sample[i,] <- as.numeric(parMCMC)
 			b[i] <- attr(parMCMC,"beta")
 			a[i] <- ret$accepted
+			MODE[i] <- ret$mode
+			cpuSeconds[i] <- ret$cpuSeconds
 			A <- ((i-1)*A + a[i])/i
 			if (verbose && i%%10==0) {
 				cli::cli_progress_update(inc=10, status=sprintf("a: %i %%",round(A*100)))
@@ -279,6 +284,8 @@ mcmc <- function(update, initial.value=NULL, verbose=getOption("uqsa.verbose", i
 		attr(sample,"lastPoint") <- parMCMC
 		attr(sample,"beta") <- b
 		attr(sample,"stepSize") <- eps
+		attr(sample,"cpuSeconds") <- cpuSeconds
+		attr(sample,"mode") <- MODE
 		return(sample)
 	}
 	comment(M) <- "function(parMCMC,N=1000,eps=1e-4) where eps is the step-size (numeric scalar)"
@@ -470,12 +477,16 @@ mcmc_mpi <- function(update, comm, swapDelay=0, swapFunc=pbdMPI_swap_temperature
 		a <- logical(N)
 		swaps <- logical(N)
 		h <- numeric(N)
+		MODE <- character(N)
+		cpuSeconds <- numeric(N)
 		for (i in seq(N)){
 			ret <- update(parMCMC,eps)
 			parMCMC <- ret$par
 			sample[i,] <- as.numeric(parMCMC)
 			LL <- attr(parMCMC,"logLikelihood")
 			B <- attr(parMCMC,"beta")
+			MODE[i] <- ret$mode
+			cpuSeconds[i] <- ret$cpuSeconds
 			a[i] <- ret$accepted
 			ll[i] <- LL
 			b[i]  <- B
@@ -495,6 +506,8 @@ mcmc_mpi <- function(update, comm, swapDelay=0, swapFunc=pbdMPI_swap_temperature
 		attr(sample,"swapRate") <- mean(swaps)
 		attr(sample,"swaps") <- swaps
 		attr(sample,"stepSize") <- h
+		attr(sample,"cpuSeconds") <- cpuSeconds
+		attr(sample,"mode") <- MODE
 		return(sample)
 	}
 	comment(M) <- "function(parMCMC, N=1000, eps=1e-4) where eps is the step size, and N the sample size"
@@ -784,42 +797,72 @@ rmvnorm <- function(mean,precision){
 	return(x)
 }
 
-smmala_prep <- function(beta, parMCMC, R0, G0, eps = 1e-2, C = 1e2){
+#' prepares some values needed for an smmala transition
+#'
+#' Calculates an eigenvalue decomposition for the metric tensor
+#'
+#' @noRd
+#' @param beta parallel tempering inverse temperature
+#' @param parMCMC Markov chain variable
+#' @param R0 cholesky factor of G0
+#' @param G0 prior Fisher information (or regularizing term)
+#' @param eps SMMALA step size (`h^2` in literature)
+#' @param C gradient tempering factor
+#' @param lambda range of allowed lambda values
+smmala_prep <- function(beta, parMCMC, R0, G0, eps = 1e-2, C = 2, lambda = c(1e-6, 1e8)) {
 	fi <- parMCMC %@% "fisherInformation"
 	gradL <- parMCMC %@% "gradLogLikelihood"
 	gradP <- parMCMC %@% "gradLogPrior"
 	G <- (beta^2 * fi) + G0
-	R <- NULL
-	if (all(is.finite(G))){
-		R <- tryCatch(chol(G), error = function(e) NULL)
-	}
-	if (is.null(R) || (min(diag(R)) / max(diag(R)))^2 < 1e-11) {
+	if (!all(is.finite(G))) { # safe fall-back
 		R <- R0
 		g <- as.numeric(gradP)
-	} else {
-		g <- as.numeric(beta * gradL + gradP)
+		y <- backsolve(R, g, transpose = TRUE)
+		G_1_g <- backsolve(R, y)
+		log_det_G <- 2 * sum(log(diag(R)))
+		n <- 1 + eps * sqrt(sum(y^2))/(2*C)
+		mu <- as.numeric(parMCMC) + 0.5*eps*G_1_g/n
+		k <- length(mu)
+		names(mu) <- names(parMCMC)
+		return(list(mode="chol", R=R, mu=mu, eps=eps, log_det_prec=log_det_G-k*log(eps)))
 	}
-	y <- backsolve(R, g, transpose = TRUE)
-	G_1_g <- backsolve(R, y)
+	ev <- eigen(0.5 * (G + t(G)), symmetric = TRUE) # make symmetric if it was not
+	## G = Q*L*t(Q)
+	Q <- ev$vectors                                 #
+	L <- pmin(pmax(ev$values, lambda[1]), lambda[2])
+	g <- as.numeric(beta * gradL + gradP)
+	tQ_g <- crossprod(Q, g)                 # project g into eigenbasis
+	y <- tQ_g/sqrt(L)                       # Norm(y,2) = sqrt(g^T G^{-1} g)
+	G_1_g <- as.numeric(Q %*% (tQ_g/L)) # G^{-1} g
 	n <- 1 + eps*sqrt(sum(y^2))/(2*C)
-	mu <- as.numeric(parMCMC) + 0.5 * eps * G_1_g / n
+	mu <- as.numeric(parMCMC) + 0.5*eps*G_1_g/n
 	k <- length(mu)
-	log_det_prec <- 2 * sum(log(diag(R))) - k * log(eps)
+	log_det_prec <- sum(log(L))-k*log(eps)
 	names(mu) <- names(parMCMC)
-	list(R = R, mu = mu, eps = eps, log_det_prec = log_det_prec)
+	return(list(mode = "eigen",Q=Q,sqrt_eigenvalues=sqrt(L), mu=mu, eps=eps, log_det_prec=log_det_prec))
 }
 
 smmala_propose <- function(prep){
-	p <- prep$mu + sqrt(prep$eps) * backsolve(prep$R, rnorm(length(prep$mu)))
+	z <- rnorm(length(prep$mu))
+	if (prep$mode == "eigen") {
+		p <- prep$mu+sqrt(prep$eps)*as.numeric(prep$Q %*% (z/prep$sqrt_eigenvalues))
+	} else {
+		p <- prep$mu+sqrt(prep$eps)*backsolve(prep$R, z)
+	}
 	names(p) <- names(prep$mu)
 	return(p)
 }
 
 smmala_log_density <- function(parTarget, prep){
 	k <- length(prep$mu)
-	r_xm <- as.numeric(prep$R %*% (as.numeric(parTarget) - prep$mu))
-	quad <- sum(r_xm^2) / prep$eps
-	return(0.5 * (-k * log(2 * pi) + prep$log_det_prec - quad))
+	d <- as.numeric(parTarget) - prep$mu
+	if (prep$mode == "eigen") {
+		quad <- sum((as.numeric(crossprod(prep$Q, d)) * prep$sqrt_eigenvalues)^2) / prep$eps
+	} else {
+		quad <- sum(as.numeric(prep$R %*% dx)^2) / prep$eps
+	}
+	D <- 0.5*(prep$log_det_prec-quad-k*log(2*pi))
+	return(D)
 }
 
 #' Makes an SMMALA move
@@ -974,9 +1017,14 @@ metropolis_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm
 			priorProposal <- dprior(parProposal)
 			attr(parProposal,"prior") <- priorProposal
 			if (priorProposal == 0.0 || !parAcceptable(parProposal)) {
-				return(list(par=parGiven,accepted=FALSE))
+				return(list(par=parGiven,accepted=FALSE,mode="scalar",cpuSeconds=0.0))
 			}
 			attr(parProposal,"simulations") <- simulate(parProposal)
+			cpuSeconds <- sum(sapply(attr(parProposal,"simulations"),\(x) x$cpuSeconds))
+			simSuccess <- any(sapply(attr(parProposal,"simulations"),\(x) x$status!=0))
+			if (!simFailure){
+				return(list(par=parGiven,accepted=FALSE,mode="scalar",cpuSeconds=cpuSeconds))
+			}
 			llProposal <- logLikelihood(parProposal)
 			if (!is.numeric(llProposal) || length(llProposal)!=1){
 				warning(sprintf("metropolis_update encountered an invalid likelihood value: %f\n",llProposal[1]))
@@ -987,9 +1035,9 @@ metropolis_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm
 			if (is.null(L)) warning("Likelihood is NULL; llProposal: ",llProposal," llGiven: ",llGiven," beta: ",beta," L:",L,"\n")
 			P <- priorProposal/priorGiven
 			if (!is.null(L) && !is.null(P) && is.finite(L) && is.finite(P) && runif(1) < L*P){
-				return(list(par=parProposal,accepted=TRUE))
+				return(list(par=parProposal,accepted=TRUE,mode="scalar",cpuSeconds=cpuSeconds))
 			} else {
-				return(list(par=parGiven,accepted=FALSE))
+				return(list(par=parGiven,accepted=FALSE,mode="scalar",cpuSeconds=cpuSeconds))
 			}
 		}
 	} else {
@@ -1005,9 +1053,14 @@ metropolis_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm
 			priorProposal <- dprior(parProposal)
 			attr(parProposal,"prior") <- priorProposal
 			if (priorProposal < 1e-15*priorGiven+1e-15 || !parAcceptable(parProposal)) {
-				return(list(par=parGiven,accepted=FALSE))
+				return(list(par=parGiven,accepted=FALSE,mode="matrix",cpuSeconds=0))
 			}
 			attr(parProposal,"simulations") <- simulate(parProposal)
+			cpuSeconds <- sum(sapply(attr(parProposal,"simulations"),\(x) x$cpuSeconds))
+			simSuccess <- any(sapply(attr(parProposal,"simulations"),\(x) x$status!=0))
+			if (!simFailure){
+				return(list(par=parGiven,accepted=FALSE,mode="matrix",cpuSeconds=cpuSeconds))
+			}
 			llProposal <- logLikelihood(parProposal)
 			if (!is.numeric(llProposal) || length(llProposal)!=1){
 				warning(sprintf("metropolis update encountered an invalid likelihood value: %f\n",llProposal[1]))
@@ -1018,9 +1071,9 @@ metropolis_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm
 			if (is.null(L)) warning("Likelihood is NULL; llProposal: ",llProposal," llGiven: ",llGiven," beta: ",beta," L:",L,"\n")
 			P <- priorProposal/priorGiven
 			if (!is.null(L) && !is.null(P) && is.finite(L) && is.finite(P) && runif(1) < L*P){
-				return(list(par=parProposal,accepted=TRUE))
+				return(list(par=parProposal,accepted=TRUE,mode="matrix",cpuSeconds=cpuSeconds))
 			} else {
-				return(list(par=parGiven,accepted=FALSE))
+				return(list(par=parGiven,accepted=FALSE,mode="matrix",cpuSeconds=cpuSeconds))
 			}
 		}
 	}
@@ -1269,9 +1322,14 @@ smmala_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm(x))
 		parProposal <- smmala_propose(prepGiven) #smmala_move(beta,parGiven,G0,eps)
 		priorProposal <- dprior(parProposal)
 		if (priorProposal < 1e-15*priorGiven+1e-15 || !parAcceptable(parProposal)){
-			return(list(par=parGiven,accepted=FALSE))
+			return(list(par=parGiven,accepted=FALSE,mode=prepGiven$mode,cpuSeconds=0))
 		}
 		attr(parProposal,"simulations") <- simulate(parProposal)
+		cpuSeconds <- sum(sapply(attr(parProposal,"simulations"),\(x) x$cpuSeconds))
+		simFailure <- any(sapply(attr(parProposal,"simulations"),\(x) x$status!=0))
+		if (simFailure){
+			return(list(par=parGiven,accepted=FALSE,mode=prepGiven$mode,cpuSeconds=cpuSeconds))
+		}
 		llProposal <- logLikelihood(parProposal)
 		if (!is.numeric(llProposal) || length(llProposal)!=1){
 			warning(sprintf("smmala update encountered an invalid likelihood value: %f\n",llProposal[1]))
@@ -1291,9 +1349,9 @@ smmala_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm(x))
 		K <- exp(bwdLogDensity - fwdLogDensity) %otherwise% 0.0
 		flush.console()
 		if (is.finite(L) && is.finite(K) && is.finite(P) && runif(1) < L * P * K){
-			return(list(par=parProposal,accepted=TRUE))
+			return(list(par=parProposal,accepted=TRUE,mode=prepGiven$mode,cpuSeconds=cpuSeconds))
 		} else {
-			return(list(par=parGiven,accepted=FALSE))
+			return(list(par=parGiven,accepted=FALSE,mode=prepGiven$mode,cpuSeconds=cpuSeconds))
 		}
 	}
 	attr(U,"algorithm") <- "smmala"
@@ -2083,7 +2141,7 @@ metropolis_init <- function(x,m,o=as_ode(m,cla=FALSE),ex=experiments(m,o), beta=
 #'     h <- tune_step_size(rwm,p,N=20,iter.max=1)
 #'   }
 #'   options(opt)
-tune_step_size <- function(MCMC,parMCMC=attr(MCMC,"init"),target_acceptance=0.7, iter.max=6, h=1e-4, N=100, verbose=getOption("uqsa.verbose", interactive())){
+tune_step_size <- function(MCMC,parMCMC=attr(MCMC,"init"),target_acceptance=0.243, iter.max=6, h=1e-4, N=100, verbose=getOption("uqsa.verbose", interactive())){
 	A <- target_acceptance
 	for (i in seq(iter.max)){
 		if (verbose) cli::cli_progress_step("iteration {i}/{iter.max}")
