@@ -7,7 +7,7 @@
 tune_step_size(
   MCMC,
   parMCMC = attr(MCMC, "init"),
-  target_acceptance = 0.25,
+  target_acceptance = 0.7,
   iter.max = 6,
   h = 1e-04,
   N = 100,

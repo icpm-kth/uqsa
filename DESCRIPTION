@@ -35,7 +35,8 @@ Suggests:
     testthat (>= 3.0.0),
     knitr,
     rmarkdown,
-    hexbin
+    hexbin,
+    hadron
 SystemRequirements: GSL (>= 2.7)
 Roxygen: list(markdown = TRUE)
 Config/testthat/edition: 3

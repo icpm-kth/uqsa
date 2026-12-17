@@ -13,7 +13,7 @@ smmala_update(
   fisherInformation = fi(log10ParMapJac),
   fisherInformationPrior = 0,
   parAcceptable = function(p) all(is.finite(p)),
-  gradNormThreshold = 4
+  gradNormThreshold = 100
 )
 }
 \arguments{
