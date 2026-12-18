@@ -13,7 +13,7 @@ smmala_update(
   fisherInformation = fi(log10ParMapJac),
   fisherInformationPrior = 0,
   parAcceptable = function(p) all(is.finite(p)),
-  gradNormThreshold = 100
+  gradNormThreshold = 1e+05
 )
 }
 \arguments{
@@ -44,9 +44,10 @@ prior distribution (or rather, the precision of the prior)}
 proposal based on the values of the parameters alone (shortcut
 to rejection, sans simulation)}
 
-\item{gradNormThreshold}{when the norm of the gradient is bigger than
-this number, the gradient gets tempered (the direction is
-preserved)}
+\item{gradNormThreshold}{when the norm of the gradient is bigger
+than this number (in the metric space created by the Fisher
+Infomration as norm), the gradient gets tempered (the direction
+is preserved)}
 }
 \value{
 a closure with the arguments: (parGiven, eps=1e-4), where

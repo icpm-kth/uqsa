@@ -1281,9 +1281,10 @@ fi <- function(parMapJac=\(x) diag(1,length(x),length(x))){
 #' @param parAcceptable a function that can be used to reject a
 #'     proposal based on the values of the parameters alone (shortcut
 #'     to rejection, sans simulation)
-#' @param gradNormThreshold when the norm of the gradient is bigger than
-#'     this number, the gradient gets tempered (the direction is
-#'     preserved)
+#' @param gradNormThreshold when the norm of the gradient is bigger
+#'     than this number (in the metric space created by the Fisher
+#'     Infomration as norm), the gradient gets tempered (the direction
+#'     is preserved)
 #' @return a closure with the arguments: (parGiven, eps=1e-4), where
 #'     `parGiven` is the current position of the Markov chain (a
 #'     numeric vector, with attributes), and `eps` the current step
@@ -1307,7 +1308,7 @@ fi <- function(parMapJac=\(x) diag(1,length(x),length(x))){
 #' ## updated value:
 #' print(p2)
 #' print(sum(abs(p2-p)))
-smmala_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm(x)), gradLogLikelihood=gllf(log10ParMapJac), gprior=\(x) (-x), fisherInformation=fi(log10ParMapJac), fisherInformationPrior=0, parAcceptable=\(p) all(is.finite(p)), gradNormThreshold=1e2){
+smmala_update <- function(simulate, logLikelihood=ll, dprior=\(x) prod(dnorm(x)), gradLogLikelihood=gllf(log10ParMapJac), gprior=\(x) (-x), fisherInformation=fi(log10ParMapJac), fisherInformationPrior=0, parAcceptable=\(p) all(is.finite(p)), gradNormThreshold=1e5){
 	G0 <- fisherInformationPrior
 	R0 <- chol(fisherInformationPrior)
 	C <- gradNormThreshold
@@ -1678,6 +1679,7 @@ logParMapJac <- function(parMCMC){
 #' @param ex experiments of `m`, with simulation instructions for `o`.
 #' @param x initial point of the Markov chain, pre in initialized to
 #'     have the right attributes.
+#' @param s simulator
 #' @param comm (optional) a pbdMPI comm parameter, with rank and size attribute
 #' @param beta inverse temperatur parameter for parallel tempering (scales the log-likelihood)
 #' @param verbose prints extra messages when TRUE
@@ -1702,7 +1704,7 @@ logParMapJac <- function(parMCMC){
 #'   } else {
 #'     smallSample <- smmala(p,1,1e-4)
 #'   }
-high_level_smmala <- function(m,o=as_ode(m,cla=TRUE),ex=experiments(m,o), x=values(m$Parameter), comm=0, beta=1.0, verbose=getOption("uqsa.verbose", interactive())){
+high_level_smmala <- function(m,o=as_ode(m,cla=TRUE),ex=experiments(m,o), x=values(m$Parameter), s=NULL, comm=0, beta=1.0, verbose=getOption("uqsa.verbose", interactive())){
 	if (is.null(o$c_path) || is.null(o$so_path) || !file.exists(o$so_path)){
 		C <- generate_code(o)
 		c_path(o) <- write_c_code(C)
@@ -1739,9 +1741,9 @@ high_level_smmala <- function(m,o=as_ode(m,cla=TRUE),ex=experiments(m,o), x=valu
 		parMap <- identity
 		parMapJac <- diag(rep(1.0,length(x)))
 	}
-	if (NO_MPI_CONTEXT){
+	if (NO_MPI_CONTEXT && missing(s)){
 		s <- simulator.c(ex,o,parMap=parMap,omit=0)
-	} else {
+	} else if (missing(s)){
 		s <- simfi(ex,o,parMap=parMap,omit=0)
 	}
 	mean <- m$Parameter$mean %otherwise% values(m$Parameter)
@@ -1899,6 +1901,7 @@ smmala_init <- function(x,m,o=as_ode(m,cla=TRUE),ex=experiments(m,o), comm=0, be
 #' @param ex experiments of `m`, with simulation instructions for `o`.
 #' @param x initial point of the Markov chain, pre in initialized to
 #'     have the right attributes.
+#' @param s a simulator (optional)
 #' @param beta for parallel tempering, the log-likelihood will have a
 #'     factor of `beta` applied to it
 #' @param comm if provided the returned algorithm will use MPI; `comm`
@@ -1927,7 +1930,7 @@ smmala_init <- function(x,m,o=as_ode(m,cla=TRUE),ex=experiments(m,o), comm=0, be
 #'   } else {
 #'     smallSample <- rwm(rwm %@% "init",floor(N/5),1e-6)
 #'   }
-high_level_metropolis <- function(m,o=as_ode(m,cla=FALSE),ex=experiments(m,o), x=values(m$Parameter), beta=1.0, comm=0, verbose=getOption("uqsa.verbose", interactive())){
+high_level_metropolis <- function(m,o=as_ode(m,cla=FALSE),ex=experiments(m,o), x=values(m$Parameter), s=NULL, beta=1.0, comm=0, verbose=getOption("uqsa.verbose", interactive())){
 	if (is.null(so_path(o)) || !file.exists(so_path(o))){
 		C <- generate_code(o)
 		c_path(o) <- write_c_code(C)
@@ -1960,9 +1963,9 @@ high_level_metropolis <- function(m,o=as_ode(m,cla=FALSE),ex=experiments(m,o), x
 		if (verbose) message("The parameters are given in linear scale, they will be used as is.")
 		parMap <- identity
 	}
-	if (missing(comm)){
+	if (missing(comm) && missing(s)){
 		s <- simulator.c(ex,o,parMap=parMap,omit=2)
-	} else {
+	} else if (missing(s)){
 		s <- simfi(ex,o,parMap=parMap,omit=2)
 	}
 	stdv <- uncertainty(m$Parameter)
@@ -2162,6 +2165,7 @@ tune_step_size <- function(MCMC,parMCMC=attr(MCMC,"init"),target_acceptance=0.24
 			h <- h*max(2*a^2/(A^2 + a^2),0.001)
 		}
 		if (verbose) cli::cli_progress_done()
+		a0 <- a
 	}
 	return(h)
 }

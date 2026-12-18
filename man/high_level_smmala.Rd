@@ -9,6 +9,7 @@ high_level_smmala(
   o = as_ode(m, cla = TRUE),
   ex = experiments(m, o),
   x = values(m$Parameter),
+  s = NULL,
   comm = 0,
   beta = 1,
   verbose = getOption("uqsa.verbose", interactive())
@@ -23,6 +24,8 @@ high_level_smmala(
 
 \item{x}{initial point of the Markov chain, pre in initialized to
 have the right attributes.}
+
+\item{s}{simulator}
 
 \item{comm}{(optional) a pbdMPI comm parameter, with rank and size attribute}
 

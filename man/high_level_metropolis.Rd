@@ -9,6 +9,7 @@ high_level_metropolis(
   o = as_ode(m, cla = FALSE),
   ex = experiments(m, o),
   x = values(m$Parameter),
+  s = NULL,
   beta = 1,
   comm = 0,
   verbose = getOption("uqsa.verbose", interactive())
@@ -23,6 +24,8 @@ high_level_metropolis(
 
 \item{x}{initial point of the Markov chain, pre in initialized to
 have the right attributes.}
+
+\item{s}{a simulator (optional)}
 
 \item{beta}{for parallel tempering, the log-likelihood will have a
 factor of \code{beta} applied to it}
